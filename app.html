@@ -1657,12 +1657,20 @@ async function loadTeamUsers() {
             <option value="admin" ${u.role==='admin'?'selected':''}>🔑 Admin</option>
           </select>
         </div>
-        <div style="display:flex;align-items:center;gap:8px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">
           <label style="font-size:12px;color:var(--text-muted);flex-shrink:0">Location:</label>
           <select class="fselect" style="flex:1;font-size:12px" onchange="saveUserLocation('${u.id}', this.value)">
             <option value="">Not mapped</option>
             ${boxes.map(b=>`<option value="${b.id}" ${u.locationId===b.id?'selected':''}>${xss(b.name)}</option>`).join('')}
           </select>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <label style="font-size:12px;color:var(--text-muted);flex-shrink:0;white-space:nowrap">HCP Name:</label>
+          <input type="text" class="finput" style="flex:1;font-size:12px;padding:4px 8px"
+            placeholder="Name exactly as shown in Housecall Pro"
+            value="${xss(u.hcpName||'')}"
+            onblur="saveUserHcpName('${u.id}', this.value)"
+            onkeydown="if(event.key==='Enter')this.blur()" />
         </div>
       </div>`;
     }).join('');
@@ -1737,6 +1745,18 @@ window.saveUserLocation = async function(uid, locationId) {
     if (u) u.locationId = locationId;
     toast('Location mapped','ok');
   } catch(e) { toast('Failed to save location: '+e.message,'err'); }
+};
+
+window.saveUserHcpName = async function(uid, hcpName) {
+  if (!requireAdmin('Mapping HCP names')) return;
+  hcpName = (hcpName||'').trim();
+  try {
+    await updateDoc(coDoc('users',uid), { hcpName });
+    // Update in-memory cache immediately
+    const u = teamUsersCache.find(u => u.id === uid);
+    if (u) u.hcpName = hcpName;
+    toast('HCP name saved','ok');
+  } catch(e) { toast('Failed to save HCP name: '+e.message,'err'); }
 };
 
 window.changeUserRole = async function(uid, role) {
@@ -4627,8 +4647,9 @@ function resolveTechLocation(techStr) {
   const names = (techStr||'').split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
   for (const name of names) {
     const u = teamUsersCache.find(u =>
-      (u.displayName||'').trim().toLowerCase() === name ||
-      (u.email||'').trim().toLowerCase() === name
+      (u.hcpName    && (u.hcpName   ||'').trim().toLowerCase() === name) ||
+      (u.displayName && (u.displayName||'').trim().toLowerCase() === name) ||
+      (u.email       && (u.email     ||'').trim().toLowerCase() === name)
     );
     if (u?.locationId) {
       const box = boxes.find(b => b.id === u.locationId);
