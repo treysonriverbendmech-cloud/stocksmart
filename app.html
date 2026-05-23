@@ -4672,6 +4672,29 @@ function findPartInVan(item, locationId) {
   );
 }
 
+// Returns ALL mapped tech→van pairs for a job (multi-tech support)
+function resolveAllTechLocations(techStr) {
+  const names = (techStr||'').split(',').map(s=>s.trim()).filter(Boolean);
+  const results = [];
+  const seen = new Set();
+  for (const rawName of names) {
+    const lc = rawName.toLowerCase();
+    const u = teamUsersCache.find(u =>
+      (u.hcpName     && (u.hcpName    ||'').trim().toLowerCase() === lc) ||
+      (u.displayName && (u.displayName||'').trim().toLowerCase() === lc) ||
+      (u.email       && (u.email      ||'').trim().toLowerCase() === lc)
+    );
+    if (u?.locationId && !seen.has(u.locationId)) {
+      seen.add(u.locationId);
+      const box = boxes.find(b => b.id === u.locationId);
+      results.push({ techName: rawName, locationId: u.locationId, locationName: box?.name || rawName });
+    }
+  }
+  return results;
+}
+// Stores admin's "deduct from" choice for multi-tech jobs: pendingId → locationId
+const _hcpTechOverride = {};
+
 function renderHCPPendingList() {
   const listEl  = document.getElementById('hcpPendingList');
   const emptyEl = document.getElementById('hcpPendingEmpty');
@@ -4688,22 +4711,46 @@ function renderHCPPendingList() {
       : `<span style="font-size:10px;background:rgba(245,158,11,.15);color:var(--amber);border-radius:4px;padding:1px 6px">Part # match</span>`;
     const techLabel = item.tech && item.tech !== 'Unknown' ? xss(item.tech) : '<span style="color:var(--amber)">Tech unknown</span>';
 
-    // Live location lookup — don't rely on stale stored locationName
-    const techLoc   = resolveTechLocation(item.tech);
-    const vanPart   = techLoc ? findPartInVan(item, techLoc.locationId) : null;
-    const vanStock  = vanPart ? (parseInt(vanPart.quantity)||0) : null;
-    const afterQty  = vanStock !== null ? Math.max(0, vanStock - (item.quantity||1)) : null;
+    // Live location lookup — resolve ALL mapped techs on this job
+    const allLocs  = resolveAllTechLocations(item.tech);
+    // Use admin's override pick if set, else default to first mapped tech that has the part
+    let activeLoc = null;
+    if (_hcpTechOverride[item._id]) {
+      activeLoc = allLocs.find(l => l.locationId === _hcpTechOverride[item._id]) || allLocs[0] || null;
+    } else {
+      // Prefer the first tech who actually has the part in their van
+      activeLoc = allLocs.find(l => findPartInVan(item, l.locationId)) || allLocs[0] || null;
+      if (activeLoc) _hcpTechOverride[item._id] = activeLoc.locationId;
+    }
+    const vanPart  = activeLoc ? findPartInVan(item, activeLoc.locationId) : null;
+    const vanStock = vanPart ? (parseInt(vanPart.quantity)||0) : null;
+    const afterQty = vanStock !== null ? Math.max(0, vanStock - (item.quantity||1)) : null;
 
+    // Location label — dropdown if multiple mapped techs, static label if one
     let locLabel, stockLine;
-    if (!techLoc) {
+    if (!allLocs.length) {
       locLabel  = `<span style="color:var(--red)">⚠ Not mapped — go to Settings → Team</span>`;
       stockLine = `<span style="color:var(--amber)">Cannot approve until tech is mapped to a van</span>`;
-    } else if (!vanPart) {
-      locLabel  = `<span style="color:var(--accent)">🚐 ${xss(techLoc.locationName)}</span>`;
-      stockLine = `<span style="color:var(--amber)">⚠ Part not found in ${xss(techLoc.locationName)} — transfer it there first</span>`;
+    } else if (allLocs.length === 1) {
+      locLabel = `<span style="color:var(--accent)">🚐 ${xss(activeLoc.locationName)}</span>`;
+      if (!vanPart) {
+        stockLine = `<span style="color:var(--amber)">⚠ Part not found in ${xss(activeLoc.locationName)} — transfer it there first</span>`;
+      } else {
+        stockLine = `Qty used: <strong>${item.quantity}</strong> &nbsp;·&nbsp; Stock in van: <strong>${vanStock}</strong> → <strong style="color:${afterQty<=0?'var(--red)':'var(--text)'}">${afterQty}</strong>${item.unitPrice > 0 ? ` &nbsp;·&nbsp; <span style="color:var(--green);font-weight:700">$${(+(item.unitPrice||0)).toFixed(2)}</span>` : ''}`;
+      }
     } else {
-      locLabel  = `<span style="color:var(--accent)">🚐 ${xss(techLoc.locationName)}</span>`;
-      stockLine = `Qty used: <strong>${item.quantity}</strong> &nbsp;·&nbsp; Stock in van: <strong>${vanStock}</strong> → <strong style="color:${afterQty<=0?'var(--red)':'var(--text)'}">${afterQty}</strong>${item.unitPrice > 0 ? ` &nbsp;·&nbsp; <span style="color:var(--green);font-weight:700">$${(+(item.unitPrice||0)).toFixed(2)}</span>` : ''}`;
+      // Multi-tech job — show picker
+      const opts = allLocs.map(l =>
+        `<option value="${l.locationId}" ${activeLoc&&l.locationId===activeLoc.locationId?'selected':''}>${xss(l.techName)} → ${xss(l.locationName)}</option>`
+      ).join('');
+      locLabel = `<select class="fselect" style="font-size:11px;padding:2px 6px" onchange="window._hcpTechOverride['${item._id}']=this.value;renderHCPPendingList()">
+        ${opts}
+      </select>`;
+      if (!vanPart) {
+        stockLine = `<span style="color:var(--amber)">⚠ Part not found in ${xss(activeLoc.locationName)} — transfer it there first</span>`;
+      } else {
+        stockLine = `Deducting from: <strong>${xss(activeLoc.locationName)}</strong> &nbsp;·&nbsp; Qty used: <strong>${item.quantity}</strong> &nbsp;·&nbsp; ${vanStock} → <strong style="color:${afterQty<=0?'var(--red)':'var(--text)'}">${afterQty}</strong>${item.unitPrice > 0 ? ` &nbsp;·&nbsp; <span style="color:var(--green);font-weight:700">$${(+(item.unitPrice||0)).toFixed(2)}</span>` : ''}`;
+      }
     }
 
     return `
@@ -4731,8 +4778,16 @@ window.approveHCPDeduction = async function(pendingId) {
   const item = hcpPendingItems.find(i=>i._id===pendingId); if(!item) return;
   try {
     // Always do a live location + part lookup at approval time so stale stored
-    // values (from before the tech was mapped) don't cause wrong-van deductions
-    const techLoc = resolveTechLocation(item.tech);
+    // values (from before the tech was mapped) don't cause wrong-van deductions.
+    // For multi-tech jobs the admin may have picked a specific van via _hcpTechOverride.
+    let techLoc;
+    const overrideLocId = _hcpTechOverride[pendingId];
+    if (overrideLocId) {
+      const box = boxes.find(b => b.id === overrideLocId);
+      techLoc = box ? { locationId: overrideLocId, locationName: box.name } : null;
+    } else {
+      techLoc = resolveTechLocation(item.tech);
+    }
 
     // Guard 1: Tech must be mapped to a van right now
     if (!techLoc) {
