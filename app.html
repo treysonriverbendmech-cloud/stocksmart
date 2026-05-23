@@ -4713,13 +4713,18 @@ function renderHCPPendingList() {
 
     // Live location lookup — resolve ALL mapped techs on this job
     const allLocs  = resolveAllTechLocations(item.tech);
-    // Use admin's override pick if set, else default to first mapped tech that has the part
+    // Use admin's override pick if set, else auto-detect from labor data
     let activeLoc = null;
     if (_hcpTechOverride[item._id]) {
       activeLoc = allLocs.find(l => l.locationId === _hcpTechOverride[item._id]) || allLocs[0] || null;
     } else {
-      // Prefer the first tech who actually has the part in their van
-      activeLoc = allLocs.find(l => findPartInVan(item, l.locationId)) || allLocs[0] || null;
+      // 1. If HCP told us who actually worked (laborTech), prefer that
+      if (item.laborTech) {
+        const laborLocs = resolveAllTechLocations(item.laborTech);
+        activeLoc = laborLocs.find(l => findPartInVan(item, l.locationId)) || laborLocs[0] || null;
+      }
+      // 2. Fallback: first mapped tech who has the part in their van
+      if (!activeLoc) activeLoc = allLocs.find(l => findPartInVan(item, l.locationId)) || allLocs[0] || null;
       if (activeLoc) _hcpTechOverride[item._id] = activeLoc.locationId;
     }
     const vanPart  = activeLoc ? findPartInVan(item, activeLoc.locationId) : null;

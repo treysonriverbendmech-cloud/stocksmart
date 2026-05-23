@@ -191,6 +191,18 @@ exports.handler = async (event) => {
         || (job.pro ? (job.pro.full_name || job.pro.name || '') : '')
         || 'Unknown';
 
+      // Identify which techs actually did work (not just "assigned").
+      // HCP sets work_status to values like "done", "working", "on_my_way", "in_progress"
+      // for employees who checked in. "assigned" means dispatched but never started.
+      const WORKED_STATUSES = new Set(['done','working','on my way','on_my_way','in_progress','completed','finished','checked_in','arrived']);
+      const laborEmpList = empList.filter(e => {
+        const ws = (e?.work_status || '').toLowerCase().replace(/_/g,' ');
+        return WORKED_STATUSES.has(ws);
+      });
+      const laborTech = laborEmpList
+        .map(e => e ? (e.full_name || e.name || `${e.first_name||''} ${e.last_name||''}`.trim()) : '')
+        .filter(Boolean).join(', ') || null; // null = couldn't determine who worked
+
       const completedAt = job.completed_at || job.updated_at || new Date().toISOString();
       const lineItems   = job.line_items || job.materials || job.invoice_items || [];
 
@@ -235,6 +247,7 @@ exports.handler = async (event) => {
             jobId:       job.id,
             jobNumber:   jobNum,
             tech,
+            laborTech,   // tech(s) who actually worked — null if all were just "assigned"
             completedAt,
             partId:      matched.id,
             partName:    matched.name,
@@ -257,6 +270,7 @@ exports.handler = async (event) => {
             quantity:    qty,
             unitPrice,
             tech,
+            laborTech,
             completedAt,
           });
         }
