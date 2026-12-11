@@ -1055,6 +1055,22 @@
     </div>
     <div style="padding:0 20px 8px">
       <p style="font-size:13px;color:var(--text-muted);margin-bottom:16px">These items appeared on HCP jobs but couldn't be matched to your inventory. Use <strong>AI Suggest</strong> to find the best match, then approve or skip.</p>
+      <div id="bulkMatchBar" style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;margin-bottom:14px">
+        <button class="btn btn-primary btn-sm" id="bulkMatchBtn" onclick="runBulkAIMatch()" style="white-space:nowrap">🤖 Match All with AI</button>
+        <div id="bulkMatchStatus" style="font-size:12px;color:var(--text-muted);flex:1;min-width:160px"></div>
+      </div>
+      <div id="bulkReviewPanel" class="hidden" style="margin-bottom:16px">
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px">
+          <strong style="font-size:13px;color:var(--text)">Review suggestions</strong>
+          <button class="btn btn-ghost btn-sm" onclick="bulkToggleAll(true)">Check all</button>
+          <button class="btn btn-ghost btn-sm" onclick="bulkToggleAll(false)">Uncheck all</button>
+          <div style="flex:1"></div>
+          <button class="btn btn-ghost btn-sm" onclick="closeBulkReview()">Cancel</button>
+          <button class="btn btn-success btn-sm" id="bulkApplyBtn" onclick="applyBulkMatches()">✓ Apply checked</button>
+        </div>
+        <p style="font-size:12px;color:var(--text-muted);margin:0 0 10px">Applying records the usage against the matched part and teaches Part Locker the HCP item so future syncs match it on their own. <strong style="color:var(--text)">It does not change any on-hand quantity</strong> — these are historical items. To actually deduct stock, use the per-item approve button instead.</p>
+        <div id="bulkReviewList" style="display:flex;flex-direction:column;gap:8px;max-height:52vh;overflow-y:auto"></div>
+      </div>
       <div id="unmatchedEmpty" class="hidden" style="text-align:center;padding:40px;color:var(--text-muted)">✅ All items reconciled!</div>
       <div id="unmatchedList" style="display:flex;flex-direction:column;gap:12px;max-height:65vh;overflow-y:auto"></div>
     </div>
@@ -5148,6 +5164,200 @@ function renderUnmatchedList() {
     </div>`;
   }).join('');
 }
+
+// ─── Bulk AI matching ────────────────────────────────────────────────────────
+// aiSuggestMatch handles one item per click, which does not scale: a single sync
+// can leave 140+ unmatched, and every one of those is usage that can never be
+// recorded. This runs the same matcher over all of them, then presents one list
+// to approve in a single pass.
+//
+// Applying is deliberately NOT a stock deduction. These are historical items;
+// deducting a year of them would wreck current van counts. It records history at
+// the real job date and saves the HCP id onto the part so future syncs match it
+// without asking. The per-item approve button still deducts, as it always did.
+window.PLBulk = { suggestions: [], byId: {} };
+
+window.runBulkAIMatch = async function() {
+  if (!requireAdmin('Bulk AI matching')) return;
+  const btn    = document.getElementById('bulkMatchBtn');
+  const statusEl = document.getElementById('bulkMatchStatus');
+
+  const queue = hcpUnmatchedItems.filter(i => i.status !== 'resolved' && i.status !== 'skipped');
+  if (!queue.length) { toast('Nothing left to match','ok'); return; }
+
+  if (!confirm(
+    `Run AI matching over ${queue.length} unmatched item${queue.length === 1 ? '' : 's'}?\n\n` +
+    `This calls Claude once per small group and costs a few cents.\n` +
+    `Nothing is written until you review and apply.`
+  )) return;
+
+  btn.disabled = true; btn.textContent = '\u23F3 Matching\u2026';
+  document.getElementById('bulkReviewPanel').classList.add('hidden');
+
+  const partsPayload = parts.map(p => ({
+    id: p.id, name: p.name, partNumber: p.partNumber || '',
+    price: p.price || '', category: p.category || '', boxName: p.boxName || ''
+  }));
+
+  const byId = {};
+  queue.forEach(i => { byId[i._id] = i; });
+
+  let pending = queue.map(i => ({
+    id: i._id, itemName: i.itemName, partNumber: i.partNumber || '',
+    quantity: i.quantity, unitPrice: i.unitPrice,
+    jobNumber: i.jobNumber, completedAt: i.completedAt || null
+  }));
+
+  const suggestions = [];
+  let pass = 0;
+  try {
+    while (pending.length && pass < 40) {
+      pass++;
+      statusEl.textContent = `Matching\u2026 ${suggestions.length} of ${queue.length} done (pass ${pass})`;
+      const resp = await fetch('/.netlify/functions/ai-match', {
+        method: 'POST',
+        headers: { 'Content-Type':'application/json' },
+        body: JSON.stringify({ unmatchedItems: pending, parts: partsPayload })
+      });
+      const r = await resp.json();
+      if (!resp.ok || (r.error && !r.results)) throw new Error(r.error || 'AI match failed');
+
+      (r.results || []).forEach(s => suggestions.push(s));
+
+      if (r.rateLimited) {
+        statusEl.textContent = 'Claude is throttling \u2014 waiting 10s\u2026';
+        await new Promise(res => setTimeout(res, 10000));
+      }
+      const left = new Set((r.remaining || []).map(String));
+      pending = pending.filter(p => left.has(String(p.id)));
+    }
+  } catch (e) {
+    toast('Bulk match failed: ' + e.message, 'err');
+    statusEl.innerHTML = `<span style="color:var(--red)">${xss(e.message)}</span>`;
+    btn.disabled = false; btn.textContent = '🤖 Match All with AI';
+    return;
+  }
+
+  window.PLBulk = { suggestions, byId };
+  const hits = suggestions.filter(s => s.matchId).length;
+  statusEl.textContent = `${suggestions.length} checked \u2014 ${hits} with a suggested match, ${suggestions.length - hits} with none.`;
+  btn.disabled = false; btn.textContent = '🤖 Match All with AI';
+  renderBulkReview();
+};
+
+function renderBulkReview() {
+  const panel = document.getElementById('bulkReviewPanel');
+  const list  = document.getElementById('bulkReviewList');
+  const { suggestions, byId } = window.PLBulk;
+  const withMatch = suggestions.filter(s => s.matchId);
+  if (!withMatch.length) {
+    panel.classList.remove('hidden');
+    list.innerHTML = '<div class="report-empty">No confident matches found. These items probably need parts created for them.</div>';
+    return;
+  }
+  withMatch.sort((a,b) => (b.confidence||0) - (a.confidence||0));
+  list.innerHTML = withMatch.map(s => {
+    const item = byId[s.id] || {};
+    const conf = Number(s.confidence) || 0;
+    const colour = conf >= 80 ? 'var(--green,var(--text))' : conf >= 60 ? 'var(--amber)' : 'var(--red)';
+    const checked = conf >= 80 ? 'checked' : '';
+    return `<label style="display:flex;gap:10px;align-items:flex-start;background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:10px 12px;cursor:pointer">
+      <input type="checkbox" class="bulkChk" data-id="${xss(String(s.id))}" ${checked} style="margin-top:3px;flex-shrink:0">
+      <div style="flex:1;min-width:0">
+        <div style="font-size:13px;color:var(--text)"><strong>${xss(item.itemName || '(unknown item)')}</strong></div>
+        <div style="font-size:12px;color:var(--text-muted);margin-top:2px">\u2192 ${xss(s.matchName || '')}</div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:4px">${xss(s.reason || '')}</div>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:2px">Job #${xss(String(item.jobNumber || '\u2014'))} \u00b7 qty ${xss(String(item.quantity ?? 1))}</div>
+      </div>
+      <div style="font-weight:700;font-size:13px;color:${colour};flex-shrink:0">${conf}%</div>
+    </label>`;
+  }).join('');
+  panel.classList.remove('hidden');
+}
+
+window.bulkToggleAll = function(on) {
+  document.querySelectorAll('#bulkReviewList .bulkChk').forEach(c => { c.checked = !!on; });
+};
+
+window.closeBulkReview = function() {
+  document.getElementById('bulkReviewPanel').classList.add('hidden');
+  document.getElementById('bulkMatchStatus').textContent = '';
+};
+
+window.applyBulkMatches = async function() {
+  if (!requireAdmin('Applying matches')) return;
+  const btn = document.getElementById('bulkApplyBtn');
+  const { suggestions, byId } = window.PLBulk;
+  const chosen = Array.from(document.querySelectorAll('#bulkReviewList .bulkChk'))
+    .filter(c => c.checked)
+    .map(c => suggestions.find(s => String(s.id) === c.dataset.id))
+    .filter(Boolean);
+
+  if (!chosen.length) { toast('Nothing checked','err'); return; }
+  if (!confirm(
+    `Apply ${chosen.length} match${chosen.length === 1 ? '' : 'es'}?\n\n` +
+    `\u2022 Records the usage history, dated to the real job date\n` +
+    `\u2022 Teaches Part Locker the HCP item so future syncs match it\n` +
+    `\u2022 Does NOT change any on-hand quantity\n\n` +
+    `Running this twice writes nothing new.`
+  )) return;
+
+  btn.disabled = true;
+  const partById = {};
+  parts.forEach(p => { partById[p.id] = p; });
+
+  let done = 0, failed = 0;
+  for (const s of chosen) {
+    const item = byId[s.id];
+    const part = partById[s.matchId];
+    btn.textContent = `Applying ${done + 1}/${chosen.length}\u2026`;
+    if (!item || !part) { failed++; continue; }
+    try {
+      const safe  = String(item.itemName || 'item').replace(/[^a-zA-Z0-9]/g,'_').substring(0,40);
+      const txnId = `aimatch_${item.jobId || item.jobNumber}_${safe}`;
+      await setDoc(coDoc('transactions', txnId), {
+        partId:       part.id,
+        partName:     part.name,
+        partNumber:   part.partNumber || '',
+        type:         'use',
+        quantity:     item.quantity || 1,
+        pulledBy:     item.laborTech || item.tech || 'HCP',
+        jobRef:       `HCP Job #${item.jobNumber}`,
+        locationId:   part.boxId   || null,
+        locationName: part.boxName || '',
+        category:     part.category || '',
+        subcategory:  part.subcategory || '',
+        source:       'hcp_ai_bulk',
+        backfilled:   true,
+        hcpJobId:     item.jobId || null,
+        aiConfidence: Number(s.confidence) || 0,
+        createdAt:    item.completedAt ? new Date(item.completedAt) : serverTimestamp(),
+        writtenAt:    serverTimestamp()
+      });
+      // Teach the part its HCP id so the next sync matches without asking
+      if (item.hcpUuid) {
+        await updateDoc(coDoc('parts', part.id), { hcpUuid: item.hcpUuid });
+      }
+      await updateDoc(coDoc('hcpUnmatched', item._id), {
+        status: 'resolved', resolvedAt: serverTimestamp(),
+        resolvedToPartId: part.id, resolvedBy: 'bulk-ai'
+      });
+      hcpUnmatchedItems = hcpUnmatchedItems.filter(i => i._id !== item._id);
+      done++;
+    } catch (e) {
+      console.warn('bulk apply failed for', s.id, e.message);
+      failed++;
+    }
+  }
+
+  btn.disabled = false; btn.textContent = '\u2713 Apply checked';
+  updateUnmatchedBadge();
+  renderUnmatchedList();
+  closeBulkReview();
+  document.getElementById('bulkMatchStatus').textContent =
+    `Applied ${done}${failed ? `, ${failed} failed` : ''}. No quantities changed.`;
+  toast(`Applied ${done} match${done === 1 ? '' : 'es'}`, done ? 'ok' : 'err');
+};
 
 window.aiSuggestMatch = async function(id) {
   const item = hcpUnmatchedItems.find(i=>i._id===id); if(!item) return;

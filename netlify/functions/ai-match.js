@@ -1,5 +1,14 @@
 // AI-powered matching of unmatched HCP line items to Partlocker inventory
 // Uses Claude API to find the best inventory match based on name, price, and date
+//
+// Two modes:
+//   { unmatchedItem, parts }   one item  -> { matchId, matchName, confidence, reason }
+//   { unmatchedItems, parts }  many      -> { results: [...], remaining: [ids] }
+//
+// Batch mode exists because matching one item per click does not scale: a single
+// sync can leave 140+ unmatched. It groups items into one Claude call each and
+// stops at a time budget, handing back the ids it did not reach so the caller
+// can loop — same cursor pattern as hcp-sync, and for the same 26s cap.
 
 exports.handler = async (event) => {
   if (event.httpMethod !== 'POST') {
@@ -15,9 +24,15 @@ exports.handler = async (event) => {
   try { body = JSON.parse(event.body || '{}'); }
   catch { return { statusCode: 400, body: JSON.stringify({ error: 'Invalid JSON' }) }; }
 
-  const { unmatchedItem, parts } = body;
-  if (!unmatchedItem || !parts?.length) {
-    return { statusCode: 400, body: JSON.stringify({ error: 'Missing unmatchedItem or parts' }) };
+  const { unmatchedItem, unmatchedItems, parts } = body;
+  const batch = Array.isArray(unmatchedItems) ? unmatchedItems.filter(Boolean) : null;
+  if ((!unmatchedItem && !batch?.length) || !parts?.length) {
+    return { statusCode: 400, body: JSON.stringify({ error: 'Missing unmatchedItem/unmatchedItems or parts' }) };
+  }
+
+  // ── Batch mode ────────────────────────────────────────────────────────────
+  if (batch?.length) {
+    return await runBatch(batch, parts, apiKey);
   }
 
   const jobDate = unmatchedItem.completedAt ? new Date(unmatchedItem.completedAt).toISOString().slice(0,10) : null;
@@ -105,3 +120,121 @@ Respond with ONLY valid JSON:
     return { statusCode: 500, body: JSON.stringify({ error: err.message }) };
   }
 };
+
+// ── Batch matching ──────────────────────────────────────────────────────────
+// The inventory list is the bulk of the prompt, so it is built once and reused
+// across groups rather than per item.
+function buildPartsList(parts) {
+  return parts
+    .filter(p => p.name)
+    .map(p => `ID:${p.id} | ${p.name}${p.partNumber ? ' | #'+p.partNumber : ''}${p.price ? ' | $'+parseFloat(p.price).toFixed(2) : ''}${p.category ? ' | '+p.category : ''}${p.boxName ? ' | '+p.boxName : ''}`)
+    .join('\n');
+}
+
+async function runBatch(items, parts, apiKey) {
+  const DEADLINE = Date.now() + 20000;   // Netlify caps this function at 26s
+  const GROUP = 8;
+  const partsList = buildPartsList(parts);
+  const results = [];
+  const remaining = [];
+
+  for (let i = 0; i < items.length; i += GROUP) {
+    if (Date.now() > DEADLINE) {
+      items.slice(i).forEach(it => remaining.push(it.id));
+      break;
+    }
+    const group = items.slice(i, i + GROUP);
+
+    const itemLines = group.map(it => {
+      const price = it.unitPrice ? parseFloat(it.unitPrice) : null;
+      const date  = it.completedAt ? new Date(it.completedAt).toISOString().slice(0,10) : 'unknown';
+      return `- id:"${it.id}" | name:"${it.itemName}" | part#:${it.partNumber && it.partNumber !== '\u2014' ? it.partNumber : 'none'} | price:${price ? '$'+price.toFixed(2) : 'unknown'} | qty:${it.quantity} | job:${it.jobNumber} | date:${date}`;
+    }).join('\n');
+
+    const prompt = `You are an expert HVAC parts matcher. Match each Housecall Pro invoice item below to the best part in the inventory.
+
+HCP ITEMS TO MATCH:
+${itemLines}
+
+INVENTORY:
+${partsList}
+
+MATCHING RULES:
+1. Exact part number match -> 90%+ confidence
+2. Exact price match plus a plausible name -> 85%+
+3. Name similarity. HVAC techs abbreviate heavily:
+   - "Cap 45/5" = "Dual Run Capacitor 45+5 MFD"
+   - "Cond Fan Motor" = "Condenser Fan Motor"
+   - "TXV" = "Thermostatic Expansion Valve"
+   Match on key specs: size, voltage, amperage, refrigerant type.
+4. Same category and a similar price -> 60%+
+5. Return matchId null when there is genuinely no reasonable match. Do not force one.
+
+Judge each item independently. An item with no good match is a null, not a stretch.
+
+Respond with ONLY a valid JSON array, one object per item, in the same order:
+[{"id":"the id exactly as given","matchId":"inventory part ID or null","matchName":"part name or null","confidence":0-100,"reason":"one short sentence"}]`;
+
+    try {
+      const resp = await fetch('https://api.anthropic.com/v1/messages', {
+        method: 'POST',
+        headers: {
+          'x-api-key': apiKey,
+          'anthropic-version': '2023-06-01',
+          'content-type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: 'claude-haiku-4-5-20251001',
+          max_tokens: 4096,          // ~8 objects of JSON, with headroom
+          messages: [{ role: 'user', content: prompt }]
+        })
+      });
+
+      if (!resp.ok) {
+        const errText = await resp.text();
+        // Rate limited or overloaded: hand the rest back rather than losing them
+        if (resp.status === 429 || resp.status >= 500) {
+          items.slice(i).forEach(it => remaining.push(it.id));
+          return {
+            statusCode: 200,
+            body: JSON.stringify({
+              results, remaining,
+              rateLimited: resp.status === 429,
+              error: `Claude API ${resp.status}`,
+              detail: errText.substring(0, 200)
+            })
+          };
+        }
+        return { statusCode: 500, body: JSON.stringify({ error: 'Claude API error: ' + errText.substring(0, 200) }) };
+      }
+
+      const data = await resp.json();
+      const text = data.content?.[0]?.text || '[]';
+      const arrMatch = text.match(/\[[\s\S]*\]/);
+      const parsed = arrMatch ? JSON.parse(arrMatch[0]) : [];
+      const byId = {};
+      (Array.isArray(parsed) ? parsed : []).forEach(r => { if (r && r.id) byId[String(r.id)] = r; });
+
+      // Anything the model skipped comes back as an explicit no-match, so the
+      // caller always gets one row per item it asked about.
+      group.forEach(it => {
+        const r = byId[String(it.id)];
+        results.push(r ? {
+          id: it.id,
+          matchId: r.matchId ?? null,
+          matchName: r.matchName ?? null,
+          confidence: Number(r.confidence) || 0,
+          reason: r.reason || ''
+        } : { id: it.id, matchId: null, matchName: null, confidence: 0, reason: 'No response for this item' });
+      });
+
+    } catch (err) {
+      group.forEach(it => results.push({
+        id: it.id, matchId: null, matchName: null, confidence: 0,
+        reason: 'Error: ' + err.message
+      }));
+    }
+  }
+
+  return { statusCode: 200, body: JSON.stringify({ results, remaining }) };
+}
