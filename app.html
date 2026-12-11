@@ -994,6 +994,8 @@
           <button class="btn btn-ghost" style="flex:1" onclick="document.getElementById('hcpPreview').classList.add('hidden')">Cancel</button>
           <button class="btn btn-primary" style="flex:2" id="hcpImportBtn" onclick="runHCPImport()">⬇ Import Parts</button>
         </div>
+        <button class="btn btn-ghost" style="width:100%;margin-top:8px" id="hcpNameSyncBtn" onclick="runHCPNameSync()">🔄 Sync names &amp; costs onto existing parts</button>
+        <div style="font-size:11px;color:var(--text-muted);margin-top:6px;line-height:1.5">Updates name, part #, cost and category on parts already linked to the pricebook. Never changes quantity, location, min level or photos.</div>
       </div>
       <div id="hcpImportResult" style="margin-top:12px;font-size:13px"></div>
 
@@ -4285,6 +4287,8 @@ function showHCPPreview(rows) {
   document.getElementById('hcpPreviewStats').innerHTML =
     `<span style="color:var(--green)">✓ ${newRows.length} new parts</span> ready to import` +
     (dupRows>0 ? ` · <span style="color:var(--text-muted)">${dupRows} already imported (will skip)</span>` : '') +
+    (()=>{ try { const n=hcpSyncPlan(rows).filter(x=>x.changes.name).length;
+      return n ? ` · <span style="color:var(--accent)">${n} existing can be renamed</span>` : ''; } catch(e){ return ''; } })() +
     `<div style="font-size:12px;color:var(--text-muted);font-weight:400;margin-top:2px">Quantity, location & photos can be added after import</div>`;
   // Show preview list
   const listEl = document.getElementById('hcpPreviewList');
@@ -4314,6 +4318,80 @@ window.onHCPFileDrop = function(e) {
   const reader = new FileReader();
   reader.onload = ev => { const rows=parseHCPCsv(ev.target.result); showHCPPreview(rows); };
   reader.readAsText(file);
+};
+
+// Pull canonical names/costs from the HCP pricebook onto parts already linked to it.
+// Matches on hcpUuid first, then part number. Only touches catalog fields - never
+// quantity, minQuantity, location, box or photo.
+function hcpSyncPlan(rows) {
+  const byUuid = new Map(), byPn = new Map();
+  for (const r of rows) {
+    if (r.uuid) byUuid.set(r.uuid, r);
+    const pn = (r.part_number||'').trim().toLowerCase();
+    if (pn && !byPn.has(pn)) byPn.set(pn, r);
+  }
+  const plan = [];
+  for (const p of parts) {
+    let r = p.hcpUuid ? byUuid.get(p.hcpUuid) : null;
+    if (!r) {
+      const pn = (p.partNumber||'').trim().toLowerCase();
+      if (pn) r = byPn.get(pn);
+    }
+    if (!r) continue;
+    const cost = parseFloat((r.cost||'0').replace(/[^0-9.]/g,'')) || 0;
+    const sell = parseFloat((r.price||'0').replace(/[^0-9.]/g,'')) || 0;
+    const changes = {};
+    const newName = (r.name||'').trim();
+    if (newName && newName !== p.name) changes.name = newName;
+    const newPn = (r.part_number||'').trim();
+    if (newPn && newPn !== (p.partNumber||'')) changes.partNumber = newPn;
+    if (r.uuid && r.uuid !== (p.hcpUuid||'')) changes.hcpUuid = r.uuid;
+    if (cost > 0 && Math.abs(cost - (Number(p.price)||0)) > 0.005) { changes.price = cost; changes.cost = cost; }
+    if (sell > 0 && Math.abs(sell - (Number(p.sellPrice)||0)) > 0.005) changes.sellPrice = sell;
+    const newCat = (r.category||'').trim();
+    if (newCat && newCat !== (p.hcpCategory||'')) { changes.hcpCategory = newCat; changes.subcategory = newCat; }
+    const newNotes = (r.description||'').trim();
+    if (newNotes && newNotes !== (p.notes||'')) changes.notes = newNotes;
+    if (Object.keys(changes).length) plan.push({ part: p, changes });
+  }
+  return plan;
+}
+
+window.runHCPNameSync = async function() {
+  if (!requireAdmin('Syncing part names')) return;
+  if (!hcpParsedRows.length) { toast('Upload the pricebook CSV first','err'); return; }
+  const plan = hcpSyncPlan(hcpParsedRows);
+  if (!plan.length) { toast('Everything already matches the pricebook','ok'); return; }
+  const renames = plan.filter(x => x.changes.name);
+  const sample = renames.slice(0,6)
+    .map(x => '  ' + x.part.name + '\n    → ' + x.changes.name).join('\n');
+  const ok = confirm(
+    'Sync ' + plan.length + ' part' + (plan.length===1?'':'s') + ' from the HCP pricebook?\n\n' +
+    renames.length + ' will be renamed. Quantities, locations, min levels and photos are not touched.\n\n' +
+    (sample ? sample + (renames.length>6 ? '\n  …and ' + (renames.length-6) + ' more' : '') : '') +
+    '\n\nThis cannot be undone automatically.');
+  if (!ok) return;
+  const btn = document.getElementById('hcpNameSyncBtn');
+  const label = btn.textContent;
+  btn.disabled = true;
+  let done = 0, errors = 0;
+  const BATCH = 10;
+  for (let i = 0; i < plan.length; i += BATCH) {
+    const chunk = plan.slice(i, i + BATCH);
+    await Promise.all(chunk.map(async ({ part, changes }) => {
+      try {
+        await updateDoc(coDoc('parts', part.id), { ...changes, updatedAt: serverTimestamp() });
+        done++;
+      } catch (e) { errors++; console.warn('name sync failed for', part.id, e.message); }
+    }));
+    btn.textContent = 'Syncing… ' + Math.min(i + BATCH, plan.length) + '/' + plan.length;
+  }
+  btn.textContent = label; btn.disabled = false;
+  document.getElementById('hcpImportResult').innerHTML =
+    '<div style="color:var(--green);font-weight:600">✓ Synced ' + done + ' part' + (done===1?'':'s') +
+    ' from the pricebook' + (errors ? ' (' + errors + ' failed)' : '') + '</div>' +
+    '<div style="color:var(--text-muted);margin-top:4px">Quantities, locations and photos were left alone.</div>';
+  toast('Synced ' + done + ' parts', 'ok');
 };
 
 window.runHCPImport = async function() {
