@@ -1125,6 +1125,7 @@
     <div class="stabs" style="margin-bottom:0">
       <button class="stab active" onclick="switchReportTab('reorder')">Reorder List</button>
       <button class="stab" onclick="switchReportTab('usage')">Usage Log</button>
+      <button class="stab" onclick="switchReportTab('mostused')">🔥 Most Used</button>
       <button class="stab" onclick="switchReportTab('inventory')">Full Inventory</button>
       <button class="stab" onclick="switchReportTab('receipts')">📋 Receipts</button>
       <button class="stab" onclick="switchReportTab('reconcile')">🔗 HCP Reconcile</button>
@@ -1163,6 +1164,28 @@
         <button class="btn btn-ghost btn-sm" onclick="downloadUsageCSV()" style="white-space:nowrap">⬇ CSV</button>
       </div>
       <div id="usageContent"></div>
+    </div>
+    <div class="stab-panel" id="rTabMostUsed" style="padding-top:16px">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+        <select id="muRankBy" class="filter-sel" style="flex:1;min-width:150px" onchange="renderMostUsedReport()">
+          <option value="pulls">Rank: Times pulled</option>
+          <option value="qty">Rank: Total quantity</option>
+        </select>
+        <select id="muLocFilter" class="filter-sel" style="flex:1;min-width:130px" onchange="renderMostUsedReport()">
+          <option value="">All Locations</option>
+        </select>
+        <select id="muCatFilter" class="filter-sel" style="flex:1;min-width:140px" onchange="renderMostUsedReport()">
+          <option value="">All Categories</option>
+        </select>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px;align-items:center">
+        <input type="date" id="muDateFrom" class="finput" style="flex:1;min-width:120px" onchange="renderMostUsedReport()" title="From date">
+        <input type="date" id="muDateTo" class="finput" style="flex:1;min-width:120px" onchange="renderMostUsedReport()" title="To date">
+        <button class="btn btn-ghost btn-sm" onclick="document.getElementById('muDateFrom').value='';document.getElementById('muDateTo').value='';renderMostUsedReport()" style="white-space:nowrap">Clear dates</button>
+        <button class="btn btn-ghost btn-sm" onclick="downloadMostUsedCSV()" style="white-space:nowrap">\u2b07 CSV</button>
+      </div>
+      <div style="font-size:13px;color:var(--text-muted);margin-bottom:10px">Ranked by how many separate times each product was pulled. A product stocked in several vans counts once \u2014 records are joined when they share a part # or a part name.</div>
+      <div id="mostUsedContent"></div>
     </div>
     <div class="stab-panel" id="rTabInventory" style="padding-top:16px">
       <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:8px">
@@ -2748,6 +2771,28 @@ window.saveItem = async function() {
     );
     if (!go) return;
   }
+
+  // 3. Warn when this part # is already stocked elsewhere under a different name.
+  //    Different locations are a valid stock split, but the NAME should match:
+  //    one part # described two ways means a tech searching the other wording
+  //    never finds it, and usage reports split the product in two.
+  if (partNumInput) {
+    const nameMismatch = otherParts.find(p =>
+      p.partNumber && p.partNumber.trim().toLowerCase() === partNumInput.toLowerCase()
+      && p.name && norm(p.name) !== normName
+    );
+    if (nameMismatch) {
+      const go = confirm(
+        `Part # ${partNumInput} is already stocked as:\n\n` +
+        `  "${nameMismatch.name}" in ${nameMismatch.boxName || 'no location'}\n\n` +
+        `You are saving the same part # as "${name}".\n\n` +
+        `Two names for one part # means a tech searching the other wording will ` +
+        `not find it. Use the existing name unless these really are different parts.\n\n` +
+        `Save with this name anyway?`
+      );
+      if (!go) return;
+    }
+  }
   // ─────────────────────────────────────────────────────────────────────────
 
   // Disable save button and set guard to prevent double-tap duplicates
@@ -3037,10 +3082,11 @@ window.switchTab = function(tab) {
 };
 
 window.switchReportTab = function(tab) {
-  const tabs = ['reorder','usage','inventory','receipts','reconcile'];
+  const tabs = ['reorder','usage','mostused','inventory','receipts','reconcile'];
   document.querySelectorAll('#reportsModal .stab').forEach((t,i)=>t.classList.toggle('active',tabs[i]===tab));
   document.querySelectorAll('#reportsModal .stab-panel').forEach((p,i)=>p.classList.toggle('active',tabs[i]===tab));
   if (tab==='usage')     { populateUsageTechFilter(); renderUsageReport(); }
+  if (tab==='mostused')  { populateMostUsedFilters(); renderMostUsedReport(); }
   if (tab==='inventory') { populateInventoryFilters(); renderInventoryReport(); }
   if (tab==='receipts')  { renderReceiptsReport(); }
   if (tab==='reconcile') { renderReconcileReport(); }
@@ -4779,6 +4825,24 @@ function renderHCPPendingList() {
   }).join('');
 }
 
+// ─── HCP quantity sanity check ───────────────────────────────────────────────
+// HCP line-item quantities are written straight through, so one mis-keyed line
+// (a price typed into the qty box, a labor line) silently deducts an absurd
+// amount and only shows up in a usage report months later. Confirm first.
+function hcpQtyApproved(qty, onHand, partName, jobNumber) {
+  const q = parseFloat(qty);
+  const bad = !isFinite(q) || q <= 0;
+  const outsized = bad || q >= 20 || (onHand > 0 && q > onHand * 5);
+  if (!outsized) return true;
+  const shown = bad ? `"${qty}"` : q;
+  return confirm(
+    `Housecall Pro says ${shown} \u00d7 ${partName} on job #${jobNumber}, ` +
+    `and the van shows ${onHand} on hand.\n\n` +
+    `A quantity this far out is usually a mis-keyed HCP line item.\n\n` +
+    `Deduct ${shown} anyway?`
+  );
+}
+
 window.approveHCPDeduction = async function(pendingId) {
   const item = hcpPendingItems.find(i=>i._id===pendingId); if(!item) return;
   try {
@@ -4815,6 +4879,8 @@ window.approveHCPDeduction = async function(pendingId) {
     }
 
     const currentQty = parseInt(vanPart.quantity)||0;
+    // Guard 4: quantity must look sane before it moves stock
+    if (!hcpQtyApproved(item.quantity, currentQty, item.partName, item.jobNumber)) return;
     const newQty = Math.max(0, currentQty - item.quantity);
     // Deduct from the correct van part (live-resolved, not stale stored partId)
     await updateDoc(coDoc('parts', vanPart.id), { quantity: newQty, updatedAt: serverTimestamp() });
@@ -5075,7 +5141,9 @@ window.approveUnmatchedMatch = async function(id, partId) {
       if (vanPart) targetPart = vanPart;
     }
 
-    const newQty = Math.max(0, (parseInt(targetPart.quantity)||0) - (item.quantity||1));
+    const onHand = parseInt(targetPart.quantity)||0;
+    if (!hcpQtyApproved(item.quantity||1, onHand, targetPart.name, item.jobNumber)) return;
+    const newQty = Math.max(0, onHand - (item.quantity||1));
     // Deduct inventory from live-resolved part
     await updateDoc(coDoc('parts', targetPart.id), { quantity: newQty, updatedAt: serverTimestamp() });
     // Save HCP UUID to part so future syncs auto-match
@@ -5583,6 +5651,169 @@ window.renderUsageReport = async function() {
 };
 
 // ─── CSV Downloads ────────────────────────────────────────────────────────────
+// ─── Most Used report ────────────────────────────────────────────────────────
+// Ranks products by how many separate times they were pulled. Part Locker keeps
+// one part record per van on purpose, so a single product can carry several part
+// numbers; usage lines are joined whenever they share a part # or a part name so
+// that product counts once instead of once per van.
+function mostUsedRows() {
+  const normNum  = s => (s||'').toLowerCase().replace(/[^a-z0-9]/g,'');
+  const normName = s => (s||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
+  const locFilter = document.getElementById('muLocFilter')?.value || '';
+  const catFilter = document.getElementById('muCatFilter')?.value || '';
+  const dateFrom  = document.getElementById('muDateFrom')?.value;
+  const dateTo    = document.getElementById('muDateTo')?.value;
+
+  // Category lives on newer transactions; fall back to the part for older ones
+  const partLookup = {};
+  parts.forEach(p => { partLookup[p.id] = p.category || ''; });
+
+  let txns = transactions.filter(t => t.type === 'use');
+  if (locFilter) txns = txns.filter(t => t.locationName === locFilter);
+  if (catFilter) txns = txns.filter(t => (t.category || partLookup[t.partId] || '') === catFilter);
+  if (dateFrom) {
+    const from = new Date(dateFrom+'T00:00:00');
+    txns = txns.filter(t => { const d = t.createdAt?.toDate?.(); return d && d >= from; });
+  }
+  if (dateTo) {
+    const to = new Date(dateTo+'T23:59:59');
+    txns = txns.filter(t => { const d = t.createdAt?.toDate?.(); return d && d <= to; });
+  }
+
+  // Union-find over part names and part numbers: a name and a number seen on the
+  // same line belong to the same product, which transitively merges the vans.
+  const parentOf = {};
+  const rootOf = tag => {
+    if (parentOf[tag] === undefined) parentOf[tag] = tag;
+    let r = tag;
+    while (parentOf[r] !== r) r = parentOf[r];
+    return r;
+  };
+  const tagsFor = t => ({
+    name: normName(t.partName)  ? 'n:' + normName(t.partName)  : '',
+    num:  normNum(t.partNumber) ? '#:' + normNum(t.partNumber) : ''
+  });
+  txns.forEach(t => {
+    const g = tagsFor(t);
+    if (!g.name && !g.num) return;
+    rootOf(g.name || g.num);
+    if (g.name && g.num) {
+      const a = rootOf(g.name), b = rootOf(g.num);
+      if (a !== b) parentOf[a] = b;
+    }
+  });
+
+  const groups = {};
+  txns.forEach(t => {
+    const g = tagsFor(t);
+    if (!g.name && !g.num) return;
+    const key = rootOf(g.name || g.num);
+    if (!groups[key]) groups[key] = { names:{}, nums:new Set(), locs:new Set(), techs:new Set(), qty:0, pulls:0, biggest:0, last:null };
+    const row = groups[key];
+    const parsed = parseFloat(t.quantity);
+    const qty = isFinite(parsed) ? parsed : 0;
+    row.qty   += qty;
+    row.pulls += 1;
+    row.biggest = Math.max(row.biggest, qty);
+    const nm = t.partName || '';
+    row.names[nm] = (row.names[nm] || 0) + 1;
+    if (t.partNumber) row.nums.add(t.partNumber);
+    if (t.locationName) row.locs.add(t.locationName);
+    (t.pulledBy||'').split(',').forEach(n => { n = n.trim(); if (n && n !== 'Unknown') row.techs.add(n); });
+    const d = t.createdAt?.toDate?.();
+    if (d && (!row.last || d > row.last)) row.last = d;
+  });
+
+  const rankBy = document.getElementById('muRankBy')?.value || 'pulls';
+  return Object.values(groups).map(row => ({
+    name:    Object.entries(row.names).sort((a,b)=>b[1]-a[1])[0]?.[0] || '(unnamed)',
+    nums:    Array.from(row.nums).sort(),
+    locs:    row.locs.size,
+    techs:   row.techs.size,
+    qty:     Math.round(row.qty * 100) / 100,
+    pulls:   row.pulls,
+    biggest: row.biggest,
+    last:    row.last
+  })).sort(rankBy === 'qty'
+    ? (a,b) => b.qty - a.qty || b.pulls - a.pulls
+    : (a,b) => b.pulls - a.pulls || b.qty - a.qty);
+}
+
+function populateMostUsedFilters() {
+  const locSel = document.getElementById('muLocFilter');
+  const catSel = document.getElementById('muCatFilter');
+  if (!locSel || !catSel) return;
+  const curLoc = locSel.value, curCat = catSel.value;
+
+  const locNames = Array.from(new Set(
+    transactions.filter(t => t.type === 'use').map(t => t.locationName).filter(Boolean)
+  )).sort((a,b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  locSel.innerHTML = '<option value="">All Locations</option>';
+  locNames.forEach(n => {
+    const o = document.createElement('option'); o.value = n; o.textContent = n; locSel.appendChild(o);
+  });
+  locSel.value = curLoc;
+
+  const partCat = {};
+  parts.forEach(p => { partCat[p.id] = p.category || ''; });
+  const cats = Array.from(new Set(
+    transactions.filter(t => t.type === 'use').map(t => t.category || partCat[t.partId] || '').filter(Boolean)
+  )).sort((a,b) => a.toLowerCase().localeCompare(b.toLowerCase()));
+  catSel.innerHTML = '<option value="">All Categories</option>';
+  cats.forEach(c => {
+    const o = document.createElement('option'); o.value = c; o.textContent = c; catSel.appendChild(o);
+  });
+  catSel.value = curCat;
+}
+
+window.renderMostUsedReport = function() {
+  const el = document.getElementById('mostUsedContent');
+  if (!el) return;
+  const rows = mostUsedRows();
+  if (!rows.length) {
+    el.innerHTML = '<div class="report-empty">No usage transactions match the current filters.</div>';
+    return;
+  }
+  const rankBy = document.getElementById('muRankBy')?.value || 'pulls';
+  const plural = (n, word) => `${n} ${n === 1 ? word : word + 's'}`;
+  el.innerHTML = rows.map((r, i) => {
+    const lead = rankBy === 'qty' ? plural(r.qty, 'unit')  : plural(r.pulls, 'pull');
+    const sub  = rankBy === 'qty' ? plural(r.pulls, 'pull') : plural(r.qty, 'unit');
+    const lastStr = r.last ? r.last.toLocaleDateString('en-US',{month:'short',day:'numeric',year:'numeric'}) : '—';
+    const warn = r.biggest >= 20
+      ? ` <span style="color:var(--amber)" title="Includes a single pull of ${r.biggest} — check it in the Usage Log">⚠</span>`
+      : '';
+    const meta = [
+      r.nums.length ? xss(r.nums.join(', ')) : 'no part #',
+      r.locs > 1 ? `${r.locs} locations` : '',
+      `last ${lastStr}`
+    ].filter(Boolean).join(' · ');
+    return `<div class="report-row">
+      <div>
+        <div class="report-row-name">${i+1}. ${xss(r.name)}${warn}</div>
+        <div class="report-row-meta">${meta}</div>
+      </div>
+      <div style="text-align:right;flex-shrink:0">
+        <div style="font-weight:700;color:var(--text)">${lead}</div>
+        <div class="report-row-meta">${sub}</div>
+      </div>
+    </div>`;
+  }).join('');
+};
+
+window.downloadMostUsedCSV = function() {
+  const rows = mostUsedRows();
+  const out = [['Rank','Product','Part #s','Pulls','Total Qty','Locations','Techs','Last Used','Check'].map(csvEscape).join(',')];
+  rows.forEach((r, i) => {
+    out.push([
+      i+1, r.name, r.nums.join(' | '), r.pulls, r.qty, r.locs, r.techs,
+      r.last ? r.last.toISOString().slice(0,10) : '',
+      r.biggest >= 20 ? `single pull of ${r.biggest}` : ''
+    ].map(csvEscape).join(','));
+  });
+  downloadCSV(`most-used-parts-${new Date().toISOString().slice(0,10)}.csv`, out);
+};
+
 function csvEscape(v) {
   const s = String(v||'').replace(/"/g,'""');
   return s.includes(',') || s.includes('"') || s.includes('\n') ? `"${s}"` : s;
