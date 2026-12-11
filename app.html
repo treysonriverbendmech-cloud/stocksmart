@@ -963,6 +963,17 @@
         </div>
         <div id="hcpSyncStatus" style="font-size:12px;color:var(--text-muted);margin-top:8px"></div>
       </div>
+      <!-- History backfill -->
+      <div style="background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:14px;margin-bottom:14px">
+        <div style="font-weight:700;font-size:13px;color:var(--text);margin-bottom:8px">📜 Backfill Usage History</div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px">Reads completed HCP jobs back to a date you pick and records what was used, dated to the real job date. <strong style="color:var(--text)">Writes history only — it never changes an on-hand quantity</strong>, so current stock counts are untouched. Jobs already synced are skipped, and running it twice writes nothing new.</div>
+        <div class="fgroup" style="margin-bottom:10px">
+          <label class="flabel">Go back to</label>
+          <input id="hcpBackfillFrom" class="finput" type="date">
+        </div>
+        <button class="btn btn-ghost btn-sm" style="width:100%" id="hcpBackfillBtn" onclick="runHCPBackfill()">📜 Preview Backfill</button>
+        <div id="hcpBackfillStatus" style="font-size:12px;color:var(--text-muted);margin-top:8px"></div>
+      </div>
       <div style="font-weight:700;font-size:13px;color:var(--text);margin-bottom:6px">📄 Pricebook Import</div>
       <div style="background:var(--surface2);border:1px solid var(--border);border-radius:var(--radius-sm);padding:14px;margin:14px 0;font-size:13px;color:var(--text-muted);line-height:1.6">
         <strong style="color:var(--text)">How to export from HCP:</strong><br>
@@ -4453,6 +4464,192 @@ window.clearHCPSyncHistory = async function() {
   }
 };
 
+// ─── HCP sync plumbing ───────────────────────────────────────────────────────
+// Fetching detail + line items costs two HCP calls per job, so a wide window
+// cannot finish inside Netlify's 26s function cap. It used to time out and write
+// nothing at all — which is why no usage history exists before Aug 2026. The
+// function now does one list page per call and hands back a cursor (a next page,
+// and/or jobs it ran out of time on); we loop here until it reports done.
+function hcpPartsPayload() {
+  return parts.map(p => ({
+    id: p.id, name: p.name, partNumber: p.partNumber||'',
+    hcpUuid: p.hcpUuid||'', quantity: p.quantity||0
+  }));
+}
+
+async function hcpCollect({ apiKey, lastSyncAt, sinceOverride, onProgress }) {
+  const pending = [], unmatched = [];
+  let cursor = { page: 1 }, passes = 0, last = null;
+  while (cursor && passes < 80) {
+    passes++;
+    if (onProgress) onProgress(passes, pending.length, unmatched.length);
+    const resp = await fetch('/.netlify/functions/hcp-sync', {
+      method: 'POST',
+      headers: { 'Content-Type':'application/json' },
+      body: JSON.stringify({
+        apiKey,
+        lastSyncAt:    lastSyncAt || null,
+        sinceOverride: sinceOverride || null,
+        page:          cursor.page,
+        jobIds:        cursor.jobIds,
+        parts:         hcpPartsPayload()
+      })
+    });
+    const r = await resp.json();
+    if (!resp.ok || r.error) {
+      const err = new Error(r.error || 'Sync failed');
+      err.hint = r.hint; err.detail = r.detail;
+      throw err;
+    }
+    (r.pending   || []).forEach(i => pending.push(i));
+    (r.unmatched || []).forEach(i => unmatched.push(i));
+    last = r;
+    if (r.remainingJobIds && r.remainingJobIds.length) cursor = { jobIds: r.remainingJobIds };
+    else if (r.hasMore && r.nextPage)                  cursor = { page: r.nextPage };
+    else                                               cursor = null;
+  }
+  return { ...(last || {}), pending, unmatched, passes };
+}
+
+// Tech name → van location, from approved users.
+async function buildTechLocationMap() {
+  const map = {};
+  try {
+    const snap = await getDocs(co('users'));
+    snap.docs.forEach(d => {
+      const u = d.data();
+      if (!u.locationId) return;
+      if (u.displayName) map[u.displayName.trim().toLowerCase()] = { locationId: u.locationId };
+      if (u.email)       map[u.email.trim().toLowerCase()]       = { locationId: u.locationId };
+    });
+    Object.keys(map).forEach(k => {
+      const box = boxes.find(b => b.id === map[k].locationId);
+      if (box) map[k].locationName = box.name;
+    });
+  } catch(e) { console.warn('buildTechLocationMap:', e.message); }
+  return map;
+}
+
+// ─── Usage history backfill ──────────────────────────────────────────────────
+// Records what HCP says was used on old jobs, WITHOUT touching stock. Approving
+// a year of old deductions through the normal queue would subtract a year of
+// parts from today's van counts and destroy them, so this writes transactions
+// only, dated to the real job date, with a deterministic id so a second run is
+// a no-op.
+window.runHCPBackfill = async function() {
+  if (!requireAdmin('Backfilling usage history')) return;
+  const btn      = document.getElementById('hcpBackfillBtn');
+  const statusEl = document.getElementById('hcpBackfillStatus');
+  const fromVal  = document.getElementById('hcpBackfillFrom').value;
+  if (!fromVal) { toast('Pick a date to go back to','err'); return; }
+  const fromDate = new Date(fromVal + 'T00:00:00');
+  if (isNaN(fromDate)) { toast('That date is not valid','err'); return; }
+
+  btn.disabled = true; btn.textContent = '\u23F3 Reading HCP\u2026';
+  statusEl.textContent = 'Connecting to Housecall Pro\u2026';
+
+  try {
+    const meta = await loadHCPMeta();
+    if (!meta.apiKey) { toast('Save your HCP API key first','err'); return; }
+
+    const result = await hcpCollect({
+      apiKey: meta.apiKey,
+      sinceOverride: fromDate.toISOString(),
+      onProgress: (pass, matched, unmatched) => {
+        statusEl.textContent = `Reading HCP\u2026 pass ${pass}, ${matched} matched, ${unmatched} unmatched so far`;
+      }
+    });
+
+    // Never write a job that already has usage recorded — that would double it.
+    const alreadySynced = new Set();
+    try {
+      const snap = await getDocs(co('hcpSyncedJobs'));
+      snap.docs.forEach(d => alreadySynced.add(d.id));
+    } catch(e) { console.warn('backfill: could not read hcpSyncedJobs', e.message); }
+
+    const fresh = (result.pending || []).filter(i => i.jobId && !alreadySynced.has(String(i.jobId)));
+    const skipped = (result.pending || []).length - fresh.length;
+    const jobCount = new Set(fresh.map(i => String(i.jobId))).size;
+
+    if (!fresh.length) {
+      statusEl.textContent = `Nothing to add \u2014 ${result.passes} passes, ${skipped} line items already recorded, ${(result.unmatched||[]).length} unmatched.`;
+      toast('No new history to backfill','ok');
+      return;
+    }
+
+    const go = confirm(
+      `Backfill usage history\n\n` +
+      `From:            ${fromVal}\n` +
+      `Jobs:            ${jobCount}\n` +
+      `Usage lines:     ${fresh.length}\n` +
+      `Already recorded: ${skipped} (skipped)\n` +
+      `Unmatched items: ${(result.unmatched||[]).length} (not written \u2014 no Part Locker match)\n\n` +
+      `This writes history only. No on-hand quantity changes.\n\n` +
+      `Write these ${fresh.length} usage lines?`
+    );
+    if (!go) { statusEl.textContent = 'Cancelled \u2014 nothing written.'; return; }
+
+    const techMap = await buildTechLocationMap();
+    const partById = {};
+    parts.forEach(p => { partById[p.id] = p; });
+
+    let written = 0;
+    const touchedJobs = new Set();
+    for (const item of fresh) {
+      btn.textContent = `\u270D Writing ${written+1}/${fresh.length}\u2026`;
+      statusEl.textContent = `Writing history \u2014 ${written} of ${fresh.length}`;
+
+      let techLoc = null;
+      for (const name of String(item.laborTech || item.tech || '').split(',')) {
+        const hit = techMap[name.trim().toLowerCase()];
+        if (hit) { techLoc = hit; break; }
+      }
+      const part = partById[item.partId] || null;
+      const safe = String(item.hcpItemName || item.partName || 'item').replace(/[^a-zA-Z0-9]/g,'_').substring(0,40);
+      const txnId = `backfill_${item.jobId}_${safe}`;
+
+      await setDoc(coDoc('transactions', txnId), {
+        partId:       item.partId || null,
+        partName:     item.partName || item.hcpItemName || '',
+        partNumber:   item.partNumber || '',
+        type:         'use',
+        quantity:     item.quantity,
+        pulledBy:     item.laborTech || item.tech || 'HCP',
+        jobRef:       `HCP Job #${item.jobNumber}`,
+        locationId:   techLoc ? techLoc.locationId   : (part ? part.boxId   || null : null),
+        locationName: techLoc ? (techLoc.locationName || '') : (part ? part.boxName || '' : ''),
+        category:     part ? (part.category    || '') : '',
+        subcategory:  part ? (part.subcategory || '') : '',
+        source:       'hcp_backfill',
+        backfilled:   true,
+        hcpJobId:     item.jobId,
+        // The real job date, not today — a backfill stamped with today's date is
+        // what made every earlier synced line look like it happened on one day.
+        createdAt:    item.completedAt ? new Date(item.completedAt) : serverTimestamp(),
+        writtenAt:    serverTimestamp()
+      });
+      touchedJobs.add(String(item.jobId));
+      written++;
+    }
+
+    // Mark these jobs so the normal sync never queues them for deduction.
+    for (const jobId of touchedJobs) {
+      await setDoc(coDoc('hcpSyncedJobs', jobId), {
+        syncedAt: serverTimestamp(), backfilled: true
+      }, { merge: true });
+    }
+
+    statusEl.innerHTML = `<span style="color:var(--green,var(--text))">Backfilled ${written} usage lines across ${touchedJobs.size} jobs. No quantities changed.</span>`;
+    toast(`Backfilled ${written} usage lines`,'ok');
+  } catch(e) {
+    const hint = e.hint ? ` \u2014 ${e.hint}` : '';
+    toast('Backfill failed: '+e.message+hint,'err');
+    statusEl.innerHTML = `<span style="color:var(--red)">${xss(e.message)}${xss(hint)}</span>`;
+  } finally {
+    btn.disabled = false; btn.textContent = '\U0001F4DC Preview Backfill';
+  }
+};
+
 window.runHCPSync = async function() {
   if (!requireAdmin('Running HCP sync')) return;
   const btn = document.getElementById('hcpSyncBtn');
@@ -4472,27 +4669,22 @@ window.runHCPSync = async function() {
 
     statusEl.textContent = 'Fetching completed jobs…';
 
-    const resp = await fetch('/.netlify/functions/hcp-sync', {
-      method: 'POST',
-      headers: { 'Content-Type':'application/json' },
-      body: JSON.stringify({
+    let result;
+    try {
+      result = await hcpCollect({
         apiKey,
         lastSyncAt: meta.lastSyncAt || null,
-        parts: parts.map(p => ({
-          id: p.id, name: p.name, partNumber: p.partNumber||'',
-          hcpUuid: p.hcpUuid||'', quantity: p.quantity||0
-        }))
-      })
-    });
-
-    const result = await resp.json();
-
-    if (!resp.ok || result.error) {
-      const msg = result.error || 'Sync failed';
-      const hint = result.hint ? ` — ${result.hint}` : '';
-      const detail = result.detail ? `<br><span style="font-size:11px;opacity:0.7">HCP said: ${xss(result.detail)}</span>` : '';
-      toast(msg+hint, 'err');
-      statusEl.innerHTML = `<span style="color:var(--red)">${xss(msg)}${xss(hint)}${detail}</span>`;
+        onProgress: (pass, matched) => {
+          statusEl.textContent = pass === 1
+            ? 'Fetching completed jobs…'
+            : `Fetching completed jobs… (pass ${pass}, ${matched} matched so far)`;
+        }
+      });
+    } catch(e) {
+      const hint = e.hint ? ` — ${e.hint}` : '';
+      const detail = e.detail ? `<br><span style="font-size:11px;opacity:0.7">HCP said: ${xss(e.detail)}</span>` : '';
+      toast(e.message+hint, 'err');
+      statusEl.innerHTML = `<span style="color:var(--red)">${xss(e.message)}${xss(hint)}${detail}</span>`;
       btn.disabled=false; btn.textContent='🔄 Sync Now';
       return;
     }

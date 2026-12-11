@@ -3,7 +3,16 @@
 // creates pending deductions for user approval.
 //
 // Called by: POST /.netlify/functions/hcp-sync
-// Body: { apiKey, lastSyncAt (ISO string, optional), parts[] }
+// Body: { apiKey, lastSyncAt (ISO string, optional), parts[],
+//         page (optional, 1-based — ONE list page is processed per call),
+//         jobIds (optional — process exactly these jobs, skipping the listing),
+//         sinceOverride (optional ISO — used by the history backfill) }
+//
+// Netlify caps this function at 26s (netlify.toml). Fetching detail + line items
+// costs two HCP calls per job, so a wide window cannot finish in one invocation:
+// it used to time out and write nothing, which is why no history exists before
+// the window got small enough to succeed. This now does one page per call and
+// hands back a cursor, so the caller loops until done.
 
 const HCP_BASE = 'https://api.housecallpro.com';
 
@@ -19,7 +28,7 @@ exports.handler = async (event) => {
   try { body = JSON.parse(event.body || '{}'); }
   catch { return { statusCode: 400, body: JSON.stringify({ error: 'Invalid JSON' }) }; }
 
-  const { apiKey, lastSyncAt, parts } = body;
+  const { apiKey, lastSyncAt, parts, page: reqPage, jobIds: reqJobIds, sinceOverride } = body;
   if (!apiKey) return { statusCode: 400, body: JSON.stringify({ error: 'Missing apiKey' }) };
 
   const headers = {
@@ -32,14 +41,25 @@ exports.handler = async (event) => {
     const debugInfo = {};
 
     // ── 1. Fetch jobs (all statuses, filter to completed ones) ────────────────
-    // First sync: go back 2 years to catch all history. After that, use lastSyncAt.
-    const since = lastSyncAt ? new Date(lastSyncAt) : new Date(Date.now() - 730 * 24 * 60 * 60 * 1000);
+    // Leave headroom under the 26s cap so we can always return a usable cursor.
+    const DEADLINE = Date.now() + 20000;
+
+    // A backfill passes sinceOverride. Otherwise: incremental, or 2 years on first run.
+    const since = sinceOverride ? new Date(sinceOverride)
+                : lastSyncAt   ? new Date(lastSyncAt)
+                : new Date(Date.now() - 730 * 24 * 60 * 60 * 1000);
+    const idsMode = Array.isArray(reqJobIds) && reqJobIds.length > 0;
+    let reachedCutoff = false;
 
     let completedJobs = [];
-    let page = 1;
+    let page = Number(reqPage) || 1;
     let totalPages = 1;
 
     do {
+      // Resume mode: the caller is handing back jobs a previous call ran out of
+      // time on, so skip the listing entirely and go straight to detail fetch.
+      if (idsMode) { completedJobs = reqJobIds.map(id => ({ id })); break; }
+
       const url = `${HCP_BASE}/jobs?page=${page}&page_size=100&sort_direction=desc`;
       const resp = await fetch(url, { headers });
 
@@ -95,16 +115,23 @@ exports.handler = async (event) => {
       // Stop only if jobs are sorted newest-first and oldest on this page is before our cutoff
       const oldestOnPage = jobs[jobs.length - 1];
       const oldestDate = oldestOnPage && (oldestOnPage.updated_at || oldestOnPage.completed_at || oldestOnPage.schedule?.end);
-      if (oldestDate && new Date(oldestDate) < since) break;
+      if (oldestDate && new Date(oldestDate) < since) { reachedCutoff = true; break; }
 
-    } while (page <= totalPages && page <= 20); // up to 20 pages = 2000 jobs
+    } while (false); // exactly one page per call — the caller loops using nextPage
 
     // ── 2. Fetch line items AND full job detail in batches of 5 ─────────────
     // Individual job endpoint returns schedule.dispatched_employees (tech names)
     // and a confirmed job_number — things the list endpoint often omits.
     const fullJobs = [];
+    const remainingJobIds = [];
     const BATCH = 5;
     for (let i = 0; i < completedJobs.length; i += BATCH) {
+      // Out of time: hand the untouched jobs back so the caller can resume them
+      // instead of the whole invocation dying and writing nothing.
+      if (Date.now() > DEADLINE) {
+        completedJobs.slice(i).forEach(j => remainingJobIds.push(j.id));
+        break;
+      }
       const chunk = completedJobs.slice(i, i + BATCH);
       const results = await Promise.all(chunk.map(async job => {
         try {
@@ -285,11 +312,21 @@ exports.handler = async (event) => {
 
     const statusesSeen = [...new Set(completedJobs.map(j => j.work_status || j.status || 'unknown'))];
 
+    // Cursor for the caller's loop: another page to list, and/or jobs this call
+    // ran out of time on. Done when both are empty.
+    const hasMore  = !idsMode && !reachedCutoff && (page - 1) < totalPages;
+
     return {
       statusCode: 200,
       body: JSON.stringify({
         ok:          true,
-        jobsScanned: completedJobs.length,
+        page:        page - (idsMode ? 0 : 1),
+        totalPages,
+        hasMore,
+        nextPage:        hasMore ? page : null,
+        remainingJobIds,
+        reachedCutoff,
+        jobsScanned: completedJobs.length - remainingJobIds.length,
         statusesSeen,
         pending,
         unmatched,
