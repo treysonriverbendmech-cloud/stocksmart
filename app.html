@@ -4646,7 +4646,7 @@ window.runHCPBackfill = async function() {
     toast('Backfill failed: '+e.message+hint,'err');
     statusEl.innerHTML = `<span style="color:var(--red)">${xss(e.message)}${xss(hint)}</span>`;
   } finally {
-    btn.disabled = false; btn.textContent = '\U0001F4DC Preview Backfill';
+    btn.disabled = false; btn.textContent = '📜 Preview Backfill';
   }
 };
 

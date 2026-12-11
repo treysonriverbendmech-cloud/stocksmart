@@ -54,6 +54,8 @@ exports.handler = async (event) => {
     let completedJobs = [];
     let page = Number(reqPage) || 1;
     let totalPages = 1;
+    const PAGE_SIZE = 100;
+    let lastPageCount = 0;
 
     do {
       // Resume mode: the caller is handing back jobs a previous call ran out of
@@ -77,6 +79,7 @@ exports.handler = async (event) => {
 
       const data = await resp.json();
       const jobs = data.jobs || data.data || data.results || [];
+      lastPageCount = jobs.length;
       const meta = data.meta || data.pagination || {};
       totalPages = meta.total_pages || meta.last_page || 1;
 
@@ -314,7 +317,12 @@ exports.handler = async (event) => {
 
     // Cursor for the caller's loop: another page to list, and/or jobs this call
     // ran out of time on. Done when both are empty.
-    const hasMore  = !idsMode && !reachedCutoff && (page - 1) < totalPages;
+    // HCP does not always return total_pages, and when it is missing totalPages
+    // falls back to 1 — which used to end the loop after the newest 100 jobs and
+    // silently cap any backfill. A full page means there is more behind it,
+    // whatever the metadata says. The page ceiling only stops a runaway.
+    const hasMore  = !idsMode && !reachedCutoff && page <= 60
+                     && (lastPageCount >= PAGE_SIZE || (page - 1) < totalPages);
 
     return {
       statusCode: 200,
@@ -322,6 +330,7 @@ exports.handler = async (event) => {
         ok:          true,
         page:        page - (idsMode ? 0 : 1),
         totalPages,
+        jobsOnPage: lastPageCount,
         hasMore,
         nextPage:        hasMore ? page : null,
         remainingJobIds,
