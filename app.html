@@ -4479,10 +4479,9 @@ function hcpPartsPayload() {
 
 async function hcpCollect({ apiKey, lastSyncAt, sinceOverride, onProgress }) {
   const pending = [], unmatched = [];
-  let cursor = { page: 1 }, passes = 0, last = null;
+  let cursor = { page: 1 }, passes = 0, last = null, rateWaits = 0;
   while (cursor && passes < 80) {
-    passes++;
-    if (onProgress) onProgress(passes, pending.length, unmatched.length);
+    if (onProgress) onProgress(passes + 1, pending.length, unmatched.length, null);
     const resp = await fetch('/.netlify/functions/hcp-sync', {
       method: 'POST',
       headers: { 'Content-Type':'application/json' },
@@ -4497,10 +4496,22 @@ async function hcpCollect({ apiKey, lastSyncAt, sinceOverride, onProgress }) {
     });
     const r = await resp.json();
     if (!resp.ok || r.error) {
+      // HCP throttles bursts. Wait it out and retry the SAME cursor rather than
+      // abandoning a backfill that may already be twenty pages deep.
+      if ((resp.status === 429 || r.rateLimited) && rateWaits < 6) {
+        rateWaits++;
+        const waitMs = Math.min(r.retryAfterMs || 4000 * rateWaits, 30000);
+        if (onProgress) onProgress(passes + 1, pending.length, unmatched.length,
+          `Housecall Pro is throttling \u2014 waiting ${Math.max(1, Math.round(waitMs/1000))}s (retry ${rateWaits} of 6)`);
+        await new Promise(res => setTimeout(res, waitMs));
+        continue;
+      }
       const err = new Error(r.error || 'Sync failed');
       err.hint = r.hint; err.detail = r.detail;
       throw err;
     }
+    passes++;
+    rateWaits = 0;
     (r.pending   || []).forEach(i => pending.push(i));
     (r.unmatched || []).forEach(i => unmatched.push(i));
     last = r;
@@ -4555,8 +4566,9 @@ window.runHCPBackfill = async function() {
     const result = await hcpCollect({
       apiKey: meta.apiKey,
       sinceOverride: fromDate.toISOString(),
-      onProgress: (pass, matched, unmatched) => {
-        statusEl.textContent = `Reading HCP\u2026 pass ${pass}, ${matched} matched, ${unmatched} unmatched so far`;
+      onProgress: (pass, matched, unmatched, note) => {
+        statusEl.textContent = note ? note
+          : `Reading HCP\u2026 pass ${pass}, ${matched} matched, ${unmatched} unmatched so far`;
       }
     });
 
@@ -4674,9 +4686,9 @@ window.runHCPSync = async function() {
       result = await hcpCollect({
         apiKey,
         lastSyncAt: meta.lastSyncAt || null,
-        onProgress: (pass, matched) => {
-          statusEl.textContent = pass === 1
-            ? 'Fetching completed jobs…'
+        onProgress: (pass, matched, _unmatched, note) => {
+          statusEl.textContent = note ? note
+            : pass === 1 ? 'Fetching completed jobs…'
             : `Fetching completed jobs… (pass ${pass}, ${matched} matched so far)`;
         }
       });

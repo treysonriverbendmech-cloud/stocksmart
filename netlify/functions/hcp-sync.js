@@ -37,6 +37,8 @@ exports.handler = async (event) => {
     'Accept': 'application/json',
   };
 
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+
   try {
     const debugInfo = {};
 
@@ -51,6 +53,25 @@ exports.handler = async (event) => {
     const idsMode = Array.isArray(reqJobIds) && reqJobIds.length > 0;
     let reachedCutoff = false;
 
+    // HCP throttles bursts with 429. Paging a wide window costs two calls per
+    // job, so a backfill trips it easily. Back off and retry, honouring
+    // Retry-After, and give up early when the wait would blow the budget — the
+    // cursor lets the caller resume instead of losing the whole invocation.
+    let rateLimitHits = 0;
+    async function hcpFetch(url, attempt = 0) {
+      const resp = await fetch(url, { headers });
+      if (resp.status !== 429 && resp.status < 500) return resp;
+      if (resp.status === 429) rateLimitHits++;
+      if (attempt >= 3) return resp;
+      const retryAfter = parseFloat(resp.headers.get('retry-after') || '');
+      const waitMs = Number.isFinite(retryAfter)
+        ? Math.min(retryAfter * 1000, 8000)
+        : Math.min(1000 * Math.pow(2, attempt), 8000);
+      if (Date.now() + waitMs > DEADLINE) return resp;
+      await sleep(waitMs);
+      return hcpFetch(url, attempt + 1);
+    }
+
     let completedJobs = [];
     let page = Number(reqPage) || 1;
     let totalPages = 1;
@@ -63,14 +84,18 @@ exports.handler = async (event) => {
       if (idsMode) { completedJobs = reqJobIds.map(id => ({ id })); break; }
 
       const url = `${HCP_BASE}/jobs?page=${page}&page_size=100&sort_direction=desc`;
-      const resp = await fetch(url, { headers });
+      const resp = await hcpFetch(url);
 
       if (!resp.ok) {
         const errText = await resp.text();
+        const retryAfterHdr = parseFloat(resp.headers.get('retry-after') || '');
         return {
           statusCode: resp.status,
           body: JSON.stringify({
             error: `HCP API error: ${resp.status} ${resp.statusText}`,
+            rateLimited: resp.status === 429,
+            retryAfterMs: Number.isFinite(retryAfterHdr) ? retryAfterHdr * 1000 : null,
+            resumePage: page,
             detail: errText.substring(0, 500),
             hint: resp.status === 401 ? 'Check your API key' : resp.status === 403 ? 'API access may require MAX plan' : ''
           })
@@ -135,13 +160,14 @@ exports.handler = async (event) => {
         completedJobs.slice(i).forEach(j => remainingJobIds.push(j.id));
         break;
       }
+      if (i > 0) await sleep(150); // stay under HCP's burst limit
       const chunk = completedJobs.slice(i, i + BATCH);
       const results = await Promise.all(chunk.map(async job => {
         try {
           // Fetch line items and individual job detail in parallel
           const [liResp, detailResp] = await Promise.all([
-            fetch(`${HCP_BASE}/jobs/${job.id}/line_items`, { headers }),
-            fetch(`${HCP_BASE}/jobs/${job.id}`, { headers }),
+            hcpFetch(`${HCP_BASE}/jobs/${job.id}/line_items`),
+            hcpFetch(`${HCP_BASE}/jobs/${job.id}`),
           ]);
 
           // Parse line items
@@ -331,6 +357,7 @@ exports.handler = async (event) => {
         page:        page - (idsMode ? 0 : 1),
         totalPages,
         jobsOnPage: lastPageCount,
+        rateLimitHits,
         hasMore,
         nextPage:        hasMore ? page : null,
         remainingJobIds,
