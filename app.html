@@ -4599,8 +4599,13 @@ window.runHCPBackfill = async function() {
     const skipped = (result.pending || []).length - fresh.length;
     const jobCount = new Set(fresh.map(i => String(i.jobId))).size;
 
-    if (!fresh.length) {
-      statusEl.textContent = `Nothing to add \u2014 ${result.passes} passes, ${skipped} line items already recorded, ${(result.unmatched||[]).length} unmatched.`;
+    // Unmatched items are the whole point of the Unmatched queue, so they are
+    // filed whatever their job's sync state — the only guard is the existing
+    // doc, which keeps anything already skipped or resolved exactly as it is.
+    const unmatchedList = result.unmatched || [];
+
+    if (!fresh.length && !unmatchedList.length) {
+      statusEl.textContent = `Nothing to add \u2014 ${result.passes} passes, ${skipped} line items already recorded.`;
       toast('No new history to backfill','ok');
       return;
     }
@@ -4611,9 +4616,9 @@ window.runHCPBackfill = async function() {
       `Jobs:            ${jobCount}\n` +
       `Usage lines:     ${fresh.length}\n` +
       `Already recorded: ${skipped} (skipped)\n` +
-      `Unmatched items: ${(result.unmatched||[]).length} (not written \u2014 no Part Locker match)\n\n` +
+      `Unmatched items: ${unmatchedList.length} (added to the Unmatched queue for AI matching)\n\n` +
       `This writes history only. No on-hand quantity changes.\n\n` +
-      `Write these ${fresh.length} usage lines?`
+      `Go ahead?`
     );
     if (!go) { statusEl.textContent = 'Cancelled \u2014 nothing written.'; return; }
 
@@ -4667,8 +4672,28 @@ window.runHCPBackfill = async function() {
       }, { merge: true });
     }
 
-    statusEl.innerHTML = `<span style="color:var(--green,var(--text))">Backfilled ${written} usage lines across ${touchedJobs.size} jobs. No quantities changed.</span>`;
-    toast(`Backfilled ${written} usage lines`,'ok');
+    // File unmatched items into the same queue runHCPSync uses, with the same
+    // deterministic id, so the two paths can never double up and the bulk AI
+    // matcher has something to work on.
+    let queued = 0;
+    for (const item of unmatchedList) {
+      btn.textContent = `\u270D Queueing ${queued+1}/${unmatchedList.length}\u2026`;
+      statusEl.textContent = `Adding unmatched items to the queue \u2014 ${queued} of ${unmatchedList.length}`;
+      const safeId = `${item.jobId||item.jobNumber}_${(item.itemName||'').replace(/[^a-zA-Z0-9]/g,'_').substring(0,40)}`;
+      try {
+        const existing = await getDoc(coDoc('hcpUnmatched', safeId));
+        if (!existing.exists()) {
+          await setDoc(coDoc('hcpUnmatched', safeId), {
+            ...item, status: 'pending', source: 'hcp_backfill', createdAt: serverTimestamp()
+          });
+          queued++;
+        }
+      } catch(e) { console.warn('backfill: could not queue', safeId, e.message); }
+    }
+    updateUnmatchedBadge();
+
+    statusEl.innerHTML = `<span style="color:var(--green,var(--text))">Backfilled ${written} usage lines across ${touchedJobs.size} jobs${queued ? `, and queued ${queued} unmatched item${queued === 1 ? '' : 's'} for AI matching` : ''}. No quantities changed.</span>`;
+    toast(`Backfilled ${written} lines, queued ${queued} unmatched`,'ok');
   } catch(e) {
     const hint = e.hint ? ` \u2014 ${e.hint}` : '';
     toast('Backfill failed: '+e.message+hint,'err');
